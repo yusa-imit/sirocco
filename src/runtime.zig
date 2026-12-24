@@ -14,16 +14,16 @@
 //! mode the blocking `dir*`/`file*`/`net*` slots, `operate` and `childWait` are thunks that run
 //! the baseline call on the offload pool while the fiber parks (`src/offload_slots.zig`). On an
 //! evented backend (`.kqueue`, `.epoll`) seven socket-creating `net*` slots and `netClose` are
-//! native (`src/net.zig`), and so are `netRead`, `netWrite`, `netSend` and `netShutdown`
-//! (`src/net_data.zig`): sockets made on a fiber are non-blocking, entered in a `sockets_max`
-//! registry and parked on the poller. `operate` is native for `net_receive` on such a socket and
-//! for streaming file reads and writes on a file opened non-blocking (`src/submit.zig`); blocking
+//! native (`src/net.zig`), and so is `netShutdown` (`src/net_data.zig`): sockets made on a fiber
+//! are non-blocking, entered in a `sockets_max` registry and parked on the poller. `operate` is
+//! native for `net_receive`, `net_read`, `net_write` and `net_send` on such a socket and for
+//! streaming file reads and writes on a file opened non-blocking (`src/submit.zig`); blocking
 //! files, `device_io_control`, everything else, and every `.threaded` call keep the thunk. The
 //! batch slots are native for a batch awaited on a fiber whose operations are all one-message
-//! `net_receive`s on registered sockets or non-blocking file streams (`src/batch.zig`); any other
-//! batch goes whole to `Io.Threaded`, which holds the carrier.
+//! `net_receive`s, stream reads, writes or sends on registered sockets, or non-blocking file
+//! streams (`src/batch.zig`); any other batch goes whole to `Io.Threaded`, which holds the carrier.
 //!
-//! Invariants: the vtable has exactly 109 slots (`slots_count`, a comptime guard against a std
+//! Invariants: the vtable has exactly 106 slots (`slots_count`, a comptime guard against a std
 //! bump); no field of `Runtime` holds a pointer into `Runtime` — `io()` and `baselineIo()` are
 //! the only places that take an address, so a `Runtime` may be moved until the first `io()`
 //! call and must stay put afterwards. sirocco state is recovered from `Io.userdata` with
@@ -131,10 +131,10 @@ pub const carriers_max: u32 = 64;
 pub const SchedState = enum { pending, ready, unavailable, unsupported };
 
 // Number of `Io.VTable` slots in the pinned std; ADR 0001 requires a build failure on a bump.
-const slots_count = 109;
+const slots_count = 106;
 
 comptime {
-    assert(@typeInfo(Io.VTable).@"struct".fields.len == slots_count);
+    assert(@typeInfo(Io.VTable).@"struct".field_names.len == slots_count);
 }
 
 pub const Backend = enum {
@@ -404,12 +404,11 @@ test "forward mode installs every baseline slot except the native and offloaded 
 
     const native = rt.io().vtable;
     const baseline = rt.baselineIo().vtable;
-    inline for (@typeInfo(Io.VTable).@"struct".fields) |field| {
-        const forwarded = @field(native, field.name) == @field(baseline, field.name);
+    inline for (@typeInfo(Io.VTable).@"struct".field_names) |name| {
+        const forwarded = @field(native, name) == @field(baseline, name);
         const replaced = fibers_supported and
-            (is_future_slot(field.name) or is_offloaded(field.name) or net.is_native(field.name) or
-                net_data.is_native(field.name) or submit.is_native(field.name) or
-                batch.is_native(field.name));
+            (is_future_slot(name) or is_offloaded(name) or net.is_native(name) or
+                net_data.is_native(name) or submit.is_native(name) or batch.is_native(name));
         try std.testing.expectEqual(!replaced, forwarded);
     }
 }
@@ -419,9 +418,9 @@ test "fail mode installs every Io.failing slot except the native future set" {
     defer rt.deinit();
 
     const native = rt.io().vtable;
-    inline for (@typeInfo(Io.VTable).@"struct".fields) |field| {
-        const failing = @field(native, field.name) == @field(Io.failing.vtable, field.name);
-        try std.testing.expectEqual(!(fibers_supported and is_future_slot(field.name)), failing);
+    inline for (@typeInfo(Io.VTable).@"struct".field_names) |name| {
+        const failing = @field(native, name) == @field(Io.failing.vtable, name);
+        try std.testing.expectEqual(!(fibers_supported and is_future_slot(name)), failing);
     }
     // The baseline stays a working Threaded whatever the mode.
     const baseline = rt.baselineIo();

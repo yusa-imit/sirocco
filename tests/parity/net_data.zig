@@ -1,5 +1,5 @@
-//! Data-path socket tests (plan 004 item 5, ADR 0003 section 3): `netRead`, `netWrite`,
-//! `netSend` and `netShutdown` are native on the evented backends: a would-block parks the fiber
+//! Data-path socket tests (plan 004 item 5, ADR 0003 section 3): `net_read`, `net_write`,
+//! `net_send` and `netShutdown` are native on the evented backends: a would-block parks the fiber
 //! on the poller instead of holding an offload worker, and `header`/`splat` reach the kernel as
 //! iovecs without copying the caller's buffers. Under `.threaded` the same tests run the
 //! offloaded path.
@@ -45,7 +45,7 @@ pub const Kind = enum {
     Canceled,
     SystemResources,
     ConnectionResetByPeer,
-    Timeout,
+    ConnectionTimedOut,
     SocketUnconnected,
     AccessDenied,
     NetworkDown,
@@ -99,12 +99,14 @@ pub fn pair_close(io: Io, pair: Pair) void {
 }
 
 pub fn raw_read(io: Io, handle: Handle, bufs: [][]u8) ReadError!usize {
-    return io.vtable.netRead(io.userdata, handle, bufs);
+    const result = try io.operate(.{ .net_read = .{ .socket_handle = handle, .data = bufs } });
+    return (try result.net_read).data_len;
 }
 
 pub fn raw_write(io: Io, handle: Handle, bytes: []const u8) WriteError!usize {
     const data = [_][]const u8{bytes};
-    return io.vtable.netWrite(io.userdata, handle, &.{}, &data, 1);
+    const result = try io.operate(.{ .net_write = .{ .socket_handle = handle, .data = &data } });
+    return result.net_write;
 }
 
 pub fn raw_shutdown(io: Io, handle: Handle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
@@ -559,7 +561,12 @@ fn send_partial(io: Io, receiver: Address) !SendOutcome {
         .{ .address = &receiver, .data_ptr = &send_buffer, .data_len = 200 },
         .{ .address = &receiver, .data_ptr = &send_buffer, .data_len = send_buffer.len },
     };
-    const failure, const sent = io.vtable.netSend(io.userdata, sender.handle, &messages, .{});
+    const result = try io.operate(.{ .net_send = .{
+        .socket_handle = sender.handle,
+        .messages = &messages,
+        .flags = .{},
+    } });
+    const failure, const sent = result.net_send;
     return .{
         .kind = if (failure) |err| kind_of(err) else .none,
         .sent = sent,
@@ -675,7 +682,7 @@ test "closing the socket a fiber is writing to from another thread gives the wri
 
     // The carrier only runs inside `await`, so joining the closer first forces the interleaving:
     // the close lands while the writer is parked and before any event can wake it. Closing
-    // concurrently with the carrier let a late ACK wake the writer, whose next `netWrite` then
+    // concurrently with the carrier let a late ACK wake the writer, whose next `net_write` then
     // started after the close: a call on a closed handle, which is the caller's bug and reaches
     // `Io.Threaded` as a foreign fd (issue 52).
     var go: std.atomic.Value(bool) = .init(false);

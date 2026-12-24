@@ -2,11 +2,11 @@
 
 > The wind that drives the fleet — an implementation of `std.Io.VTable` for Zig
 
-sirocco는 Zig 0.16의 `std.Io.VTable`을 구현하는 것을 목표로 하는 제로 의존성 파운데이션
+sirocco는 Zig 0.17의 `std.Io.VTable`을 구현하는 것을 목표로 하는 제로 의존성 파운데이션
 컴포넌트다. 목표 공개 표면은 `Runtime.io()`가 반환하는 `std.Io` 하나뿐이며, 소비자는
 `std.Io`·`Io.net`·`Io.Dir`/`Io.File`·`std.http.Client`·`std.crypto.tls.Client` 등 이미 알고
 있는 std 타입으로 그대로 sirocco 위에서 동작하게 될 예정이다. 설계상 kqueue(macOS/BSD)·
-epoll(Linux) 백엔드로 109개 vtable 슬롯을 채우고, 아직 네이티브로 구현하지 않은 슬롯
+epoll(Linux) 백엔드로 106개 vtable 슬롯을 채우고, 아직 네이티브로 구현하지 않은 슬롯
 (`dir*`, `process*`/`child*`, `random`/`randomSecure`, `progressParentFile`)은 내장된
 `Io.Threaded`로 명시적으로 위임하도록 되어 있다 (아래 Status 참고 — 현재는 파이버 기반
 동시성·futex·`sleep`·소켓 슬롯이 네이티브다). 완성되면 silica·zoltraak 서버, zr의
@@ -15,19 +15,20 @@ epoll(Linux) 백엔드로 109개 vtable 슬롯을 채우고, 아직 네이티브
 
 [![CI](https://github.com/yusa-imit/sirocco/workflows/CI/badge.svg)](https://github.com/yusa-imit/sirocco/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.16.x-orange.svg)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/zig-0.17.x-orange.svg)](https://ziglang.org)
 
 ---
 
 ## Status
 
 **v0.5.0 — 내부 마일스톤, 소비자용 아님.** 설계는 `docs/adr/0001-std-io-vtable.md`로
-확정되었고, 109개 슬롯 중 `Runtime`이 네이티브로 구현한 것은 32개다: 파이버 위의
+확정되었고, 106개 슬롯 중 `Runtime`이 네이티브로 구현한 것은 29개다: 파이버 위의
 동시성·취소(`async`/`concurrent`/`await`/`cancel`, `group*`, `checkCancel`/`recancel`/
 `swapCancelProtection`, `crashHandler`), `futexWait`/`futexWake`, `sleep`, 소켓(`netListenIp`,
 `netAccept`, `netBindIp`, `netConnectIp`, `netListenUnix`, `netConnectUnix`,
-`netSocketCreatePair`, `netRead`, `netWrite`, `netSend`, `netShutdown`, `netClose`), 그리고
-제출 엔진(`operate`, `batchAwaitAsync`, `batchAwaitConcurrent`, `batchCancel`)이다.
+`netSocketCreatePair`, `netShutdown`, `netClose`), 그리고 제출 엔진(`operate`,
+`batchAwaitAsync`, `batchAwaitConcurrent`, `batchCancel`)이다. 소켓 읽기·쓰기·전송은 Zig 0.17부터
+슬롯이 아니라 `operate`의 연산(`net_read`, `net_write`, `net_send`)이며 역시 네이티브다.
 `Options.backend = .auto`는 macOS에서 `.kqueue`, Linux에서 `.epoll`(캐리어가 폴러에서
 대기, `docs/adr/0003-evented-backends.md`), 그 외에서는 `.threaded`로 해석되며
 `Options.sockets_max`는 필수다. 폴러에 등록된 소켓(`sockets_max`개까지)과 논블로킹 파일

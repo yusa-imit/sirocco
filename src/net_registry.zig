@@ -452,7 +452,7 @@ pub const Registry = struct {
 };
 
 pub fn interest_index(interest: poller.Interest) usize {
-    return @intFromEnum(interest);
+    return @backingInt(interest);
 }
 
 fn waiter_push(slot: *Slot, index: u32, interest: poller.Interest, node: *Waiter) void {

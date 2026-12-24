@@ -107,7 +107,9 @@ fn park(
 pub fn close_baseline(rt: *Runtime, fd: fd_t) void {
     assert(fd >= 0);
     const baseline = rt.baselineIo();
-    baseline.vtable.netClose(baseline.userdata, &.{fd});
+    // The baseline closes `handle` alone; the registry keeps no address to give.
+    const socket: Socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } };
+    baseline.vtable.netClose(baseline.userdata, &.{socket});
 }
 
 pub const Route = union(enum) { fallback, fiber: *concurrency.Task, blocking };
@@ -162,8 +164,8 @@ pub fn wait_for(
 /// `err` as a member of the slot's error set, or `error.Unexpected` when the set has no such name.
 pub fn narrow(comptime E: type, err: anyerror) E {
     assert(@typeInfo(E) == .error_set);
-    inline for (@typeInfo(E).error_set.?) |member| {
-        if (std.mem.eql(u8, member.name, @errorName(err))) return @field(E, member.name);
+    inline for (@typeInfo(E).error_set.error_names.?) |name| {
+        if (std.mem.eql(u8, name, @errorName(err))) return @field(E, name);
     }
     return error.Unexpected;
 }
@@ -255,7 +257,7 @@ fn slot_bind_ip(
     const E = IpAddress.BindError;
     const rt = concurrency.runtime_of(userdata);
     const kind = kind_of(options.mode);
-    const served = kind != null and options.protocol == null and !options.ip6_only and
+    const served = kind != null and options.protocol == null and options.ip6_only == null and
         !options.allow_broadcast and address_plain(address);
     const r = if (served) route(rt, null) else Route.fallback;
     if (r == .fallback) return thunk("netBindIp", userdata, .{ address, options });
@@ -436,9 +438,10 @@ fn pair_overflow(
     return thunk("netSocketCreatePair", userdata, .{options});
 }
 
-fn slot_close(userdata: ?*anyopaque, handles: []const Socket.Handle) void {
+fn slot_close(userdata: ?*anyopaque, sockets: []const Socket) void {
     const rt = concurrency.runtime_of(userdata);
-    for (handles) |handle| {
+    for (sockets) |socket| {
+        const handle = socket.handle;
         assert(handle >= 0);
         if (!rt.sockets.enabled() or close_registered(rt, handle)) close_baseline(rt, handle);
     }

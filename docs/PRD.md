@@ -25,12 +25,12 @@ sirocco가 존재하는 이유는 "이벤트 루프를 만드는 것"이 아니�
 
 ## 2. 목표 (Goals)
 
-1. **`std.Io.VTable`의 완전한 구현체**: kqueue(macOS/BSD), epoll(Linux), 추후 io_uring(Linux)/IOCP(Windows) 백엔드로 109개 슬롯을 채운다. 공개 API는 `std.Io` 하나뿐이다.
+1. **`std.Io.VTable`의 완전한 구현체**: kqueue(macOS/BSD), epoll(Linux), 추후 io_uring(Linux)/IOCP(Windows) 백엔드로 106개 슬롯(Zig 0.17.1)을 채운다. 공개 API는 `std.Io` 하나뿐이다.
 2. **제로 의존성**: Zig std만 사용.
 3. **선언된 하이브리드**: 아직 네이티브로 구현하지 않은 슬롯(`dir*`, `process*`/`child*`, `random`/`randomSecure`, `progressParentFile`)은 내장된 `Io.Threaded`로 명시적으로 위임한다 — 숨겨진 미구현이 아니라 `Options.unimplemented`로 드러나는, 테스트되는 위임이다.
 4. **명시적 자원 관리**: allocator-first, 모든 소켓/타이머/파이버는 `Runtime.init`에서 상한만큼 할당, 취소는 std의 `Io.Cancelable`/`error.Canceled`(l 하나) 어휘를 그대로 따른다 — sirocco 고유의 취소 타입은 없다.
 5. **서버 제품이 요구하는 수준**: 10k 동시 연결, 커넥션당 고정 메모리 상한, 백프레셔, graceful shutdown.
-6. **정합성의 오라클**: 109개 슬롯 전부 `Io.Threaded`와의 차등 테스트(differential test)로 검증한다. 하나의 `Runtime`에서 `rt.io()`와 `rt.baselineIo()` 두 값을 얻어 같은 입력에 같은 결과가 나오는지 비교한다.
+6. **정합성의 오라클**: 106개 슬롯 전부 `Io.Threaded`와의 차등 테스트(differential test)로 검증한다. 하나의 `Runtime`에서 `rt.io()`와 `rt.baselineIo()` 두 값을 얻어 같은 입력에 같은 결과가 나오는지 비교한다.
 
 ## 3. 비목표 (Non-Goals)
 
@@ -58,7 +58,7 @@ sirocco는 소비자가 올라타는 탑이 아니라, std가 이미 만든 탑 
              chosen once, in the consumer's main()
   ┌────────────────────────────┐        ┌────────────────────────┐
   │ sirocco.Runtime.io()       │   or   │ Io.Threaded.io()       │
-  │ 69 native + 40 forwarded   │        │ 109 native (baseline)  │
+  │ 66 native + 40 forwarded   │        │ 106 native (baseline)  │
   └────────────────────────────┘        └────────────────────────┘
 ```
 
@@ -72,7 +72,7 @@ sirocco는 소비자가 올라타는 탑이 아니라, std가 이미 만든 탑 
        ├── src/futex.zig   P1: wait/wake table keyed by address
        ├── src/timer.zig   P2: timing wheel; now/clockResolution/sleep/deadlines
        ├── src/submit.zig  P3: Operation/Batch -> backend submission and completion
-       ├── src/net.zig     P4: 16 net* slots (socket setup, accept, connect, vectored rw)
+       ├── src/net.zig     P4: 13 net* slots (socket setup, accept, connect, close)
        ├── src/file.zig    P5: 28 file* slots
        ├── src/stderr.zig  P6: lockStderr/tryLockStderr/unlockStderr
        ├── src/hybrid.zig  H:  the forwarded set, named and asserted, one list
@@ -107,7 +107,7 @@ pub const version: std.SemanticVersion = .{ .major = 0, .minor = 5, .patch = 0 }
 
 /// Compile-time guard: sirocco's vtable is exhaustive against the pinned std.
 comptime {
-    std.debug.assert(@typeInfo(Io.VTable).@"struct".fields.len == 109);
+    std.debug.assert(@typeInfo(Io.VTable).@"struct".field_names.len == 106);
 }
 
 pub const Runtime = struct {
@@ -186,12 +186,14 @@ pub fn main(init: std.process.Init) !void {
   `CancelProtection.blocked` is in effect; no exhaustive I/O `switch` may `else => unreachable`.
 - `async` promises completion, not concurrency; only `concurrent` promises concurrency, and
   refuses with `error.ConcurrencyUnavailable`.
-- Buffers are caller-owned; `netRead`/`netWrite`/`fileReadPositional` are vectored
+- Buffers are caller-owned; `net_read`/`net_write`/`fileReadPositional` are vectored
   (`[]const []u8`) and copy nothing.
 
-### 4.3 슬롯 우선순위 (109 슬롯, 구현 순서)
+### 4.3 슬롯 우선순위 (106 슬롯, 구현 순서)
 
-이름은 `/Users/fn/.zr/toolchains/zig/0.16.0/lib/std/Io.zig:51-255`에서 그대로 가져왔다.
+이름은 Zig 0.17.1 `lib/std/Io.zig`의 `VTable`에서 그대로 가져왔다. 0.16.0의 109개에서
+`netSend`·`netRead`·`netWrite`(이제 `Io.Operation`)와 `processReplacePath`·`processSpawnPath`가
+빠지고 `inheritParentDir`·`inheritParentFile`이 들어왔다.
 
 - **P0 — 동시성/취소 코어 (12)**: 나머지 모든 슬롯이 이 위에서 suspend 한다.
   `crashHandler` · `async` · `concurrent` · `await` · `cancel` · `groupAsync` ·
@@ -204,18 +206,18 @@ pub fn main(init: std.process.Init) !void {
   `now` · `clockResolution` · `sleep` (`Io.Timeout` = `.none | .duration |
   .deadline` 을 받는다; 공개 `io.sleep(duration, clock)`은 별도 2-인자 형태)
 - **P3 — 제출 엔진 (4)**: `Io.Operation`이 `file_read_streaming`, `file_write_streaming`,
-  `device_io_control`, `net_receive`를 포함한다 — 즉 모든 스트리밍 read/write와 모든
-  데이터그램 수신은 `file*`/`net*`가 아니라 여기를 지난다. `operate` · `batchAwaitAsync` ·
-  `batchAwaitConcurrent` · `batchCancel` (v0.5.0: 등록된 소켓의 `net_receive`와 논블로킹
-  파일 스트림은 폴러에서 네이티브, 그 외 배치는 `Io.Threaded`로 통째로 위임; 유휴 배치는
-  최대 2 ms 휠 슬라이스로 깨어난다 — ADR 0003 2c)
-- **P4 — 네트워킹 (16)**: sirocco를 링크할 가치가 있게 만드는 마일스톤. (v0.5.0: 12개가
+  `device_io_control`, `net_receive`, `net_send`, `net_read`, `net_write`를 포함한다 — 즉 모든
+  스트리밍 read/write와 모든 소켓 송수신은 `file*`/`net*`가 아니라 여기를 지난다.
+  `operate` · `batchAwaitAsync` · `batchAwaitConcurrent` · `batchCancel`
+  (v0.5.0: 등록된 소켓의 `net_*` 연산과 논블로킹 파일 스트림은 폴러에서 네이티브, 그 외
+  배치는 `Io.Threaded`로 통째로 위임; 유휴 배치는 최대 2 ms 휠 슬라이스로 깨어난다 — ADR 0003
+  2c)
+- **P4 — 네트워킹 (13)**: sirocco를 링크할 가치가 있게 만드는 마일스톤. (9개가
   kqueue/epoll 폴러 위에서 네이티브; `netWriteFile` · `netInterfaceNameResolve` ·
   `netInterfaceName` · `netLookup`은 위임 유지)
   `netListenIp` · `netAccept` · `netBindIp` · `netConnectIp` · `netListenUnix` ·
-  `netConnectUnix` · `netSocketCreatePair` · `netSend` · `netRead` · `netWrite` ·
-  `netWriteFile` · `netClose` · `netShutdown` · `netInterfaceNameResolve` ·
-  `netInterfaceName` · `netLookup`
+  `netConnectUnix` · `netSocketCreatePair` · `netWriteFile` · `netClose` ·
+  `netShutdown` · `netInterfaceNameResolve` · `netInterfaceName` · `netLookup`
 - **P5 — 파일 (28)**: `fileMemoryMap*` 5개는 그룹 내에서 가장 낮은 우선순위로 분리 가능.
   `fileStat` · `fileLength` · `fileClose` · `fileWritePositional` · `fileWriteFileStreaming` ·
   `fileWriteFilePositional` · `fileReadPositional` · `fileSeekBy` · `fileSeekTo` · `fileSync` ·
@@ -235,14 +237,14 @@ pub fn main(init: std.process.Init) !void {
     `dirDeleteFile` · `dirDeleteDir` · `dirRename` · `dirRenamePreserve` · `dirSymLink` ·
     `dirReadLink` · `dirSetOwner` · `dirSetFileOwner` · `dirSetPermissions` ·
     `dirSetFilePermissions` · `dirSetTimestamps` · `dirHardLink`
-  - `process*`/`child*` (11): `processExecutableOpen` · `processExecutablePath` ·
+  - `process*`/`child*` (9): `processExecutableOpen` · `processExecutablePath` ·
     `processCurrentPath` · `processSetCurrentDir` · `processSetCurrentPath` ·
-    `processReplace` · `processReplacePath` · `processSpawn` · `processSpawnPath` ·
-    `childWait` · `childKill`
+    `processReplace` · `processSpawn` · `childWait` · `childKill`
+  - 상속된 핸들 (2): `inheritParentDir` · `inheritParentFile`
   - randomness (2): `random` · `randomSecure`
   - progress (1): `progressParentFile`
 
-(12 + 3 + 3 + 4 + 16 + 28 + 3 + 40 = 109)
+(12 + 3 + 3 + 4 + 13 + 28 + 3 + 40 = 106)
 
 ## 5. 성능 목표 (targets are gates, not predictions)
 
@@ -311,7 +313,7 @@ std가 대체함 / v1 범위 밖) 정리한다. 다음 플랜(002)이 실제 슬
   `fn expectSameResult(rt: *Runtime, comptime call: anytype, args: anytype) !void`가
   `rt.io()`와 `rt.baselineIo()` 양쪽으로 같은 호출을 실행하고 결과 태그, 페이로드,
   에러 이름을 비교한다.
-- **커버리지 단언**: `tests/parity/slots.zig`에 109개 슬롯 이름의 comptime 표를 두고,
+- **커버리지 단언**: `tests/parity/slots.zig`에 106개 슬롯 이름의 comptime 표를 두고,
   "네이티브+차등테스트 있음" 목록과 "위임됨" 목록 어느 쪽에도 없는 슬롯이 있으면 빌드
   실패. 위임된 슬롯도 테스트한다(오늘은 자명하게 통과 — 그래서 나중에 네이티브로
   바뀌는 날 회귀를 잡는 테스트가 이미 존재한다).
@@ -331,7 +333,7 @@ std가 대체함 / v1 범위 밖) 정리한다. 다음 플랜(002)이 실제 슬
 
 | 리스크 | 완화 |
 |---|---|
-| std `Io.VTable`이 0.17에서 변경됨 | 슬롯 필드를 이름으로 부르는 곳은 `src/runtime.zig` 하나뿐; `@typeInfo(Io.VTable).@"struct".fields.len == 109` comptime 단언으로 std 버전 변경을 빌드 타임에 크게 실패시킨다; 툴체인은 0.16.0에 정확히 고정 |
+| std `Io.VTable`이 다음 Zig 버전에서 변경됨 (0.17.1에서 109 → 106개로 실제 발생) | 슬롯 필드를 이름으로 부르는 곳은 `src/runtime.zig` 하나뿐; `@typeInfo(Io.VTable).@"struct".field_names.len == 106` comptime 단언으로 std 버전 변경을 빌드 타임에 크게 실패시킨다; 툴체인은 0.17.1에 정확히 고정 |
 | 위임된 슬롯이 캐리어 스레드를 블록하고 sirocco의 취소를 무시함 | 슬롯별로 문서화된 한계 — 해당 슬롯이 네이티브로 바뀌는 시점에 종료됨 |
 | 파이버가 모든 타겟에서 지원되지 않음(`Io.fiber.supported`는 aarch64/riscv64/x86_64에서만 true) | `.backend = .auto`는 미지원 타겟에서 `.threaded`로 해석되어야 하며, `Io.Evented`에 대한 무조건적 참조는 금지 |
 | macOS CI 공백 (kqueue가 첫 백엔드, cross-compile은 런타임 백엔드 버그를 못 잡음) | 플랜 001은 미룸; 다음 플랜은 미룰 수 없음 |

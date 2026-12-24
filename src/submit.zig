@@ -1,8 +1,9 @@
 //! sirocco.submit — the native `operate` slot on the evented poller (plan 004 item 7, ADR 0003
-//! section 2b): `net_receive` (`recvmsg`) on a registered socket, and `file_read_streaming` /
-//! `file_write_streaming` (`readv` / `writev`) on a file whose `flags.nonblocking` says its caller
-//! made it non-blocking. `device_io_control`, blocking files and unregistered handles keep the
-//! v0.4.0 offload thunk, which runs `Io.Threaded`'s `operate` on a worker.
+//! section 2b): `net_receive` (`recvmsg`) on a registered socket, `net_read`, `net_write` and
+//! `net_send` on one (`src/net_data.zig`), and `file_read_streaming` / `file_write_streaming`
+//! (`readv` / `writev`) on a file whose `flags.nonblocking` says its caller made it non-blocking.
+//! `device_io_control`, blocking files and unregistered handles keep the v0.4.0 offload thunk,
+//! which runs `Io.Threaded`'s `operate` on a worker.
 //!
 //! Purpose: one non-blocking syscall per call. A would-block arms the poller and parks the fiber
 //! (`net.wait_for`); the event, a cancel or a close ends the park and the call retries, so a read
@@ -58,6 +59,9 @@ fn slot_operate(
 
     return switch (operation) {
         .net_receive => |o| .{ .net_receive = try receive(rt, r, o) },
+        .net_read => |o| .{ .net_read = try net_data.read(rt, r, o) },
+        .net_write => |o| .{ .net_write = try net_data.write(rt, r, o) },
+        .net_send => |o| .{ .net_send = try net_data.send(rt, r, o) },
         .file_read_streaming, .file_write_streaming => try serve_file(rt, r, operation),
         .device_io_control => unreachable, // Proof: `route_of` sends it to the thunk.
     };
@@ -69,7 +73,9 @@ fn route_of(rt: *Runtime, operation: Io.Operation) net.Route {
     if (rt.sched_state != .ready) return .fallback;
     if (!rt.sockets.enabled()) return .fallback;
     return switch (operation) {
-        .net_receive => |o| net.route(rt, o.socket_handle),
+        inline .net_receive, .net_read, .net_write, .net_send => |o| {
+            return net.route(rt, o.socket_handle);
+        },
         .file_read_streaming => |o| file_route(rt, o.file),
         .file_write_streaming => |o| file_route(rt, o.file),
         .device_io_control => .fallback,
@@ -108,6 +114,7 @@ fn receive(rt: *Runtime, r: net.Route, o: NetReceive) Io.Cancelable!NetReceive.R
                         error.ConnectionResetByPeer,
                         error.NetworkDown,
                         error.PortUnreachable,
+                        error.ConnectionTimedOut,
                         error.Unexpected,
                         => return .{ wait_err, 0 },
                     }
@@ -230,7 +237,8 @@ fn file_of(operation: Io.Operation) Io.File {
     return switch (operation) {
         .file_read_streaming => |o| o.file,
         .file_write_streaming => |o| o.file,
-        .net_receive, .device_io_control => unreachable, // Proof: `serve_file` has a file op.
+        // Proof: `serve_file` has a file op.
+        .net_receive, .net_read, .net_write, .net_send, .device_io_control => unreachable,
     };
 }
 
@@ -243,7 +251,8 @@ fn file_run(
     return switch (operation) {
         .file_read_streaming => |o| .{ .file_read_streaming = try file_read(rt, r, o) },
         .file_write_streaming => |o| .{ .file_write_streaming = try file_write(rt, r, o) },
-        .net_receive, .device_io_control => unreachable, // Proof: only `serve_file` calls this.
+        // Proof: only `serve_file` calls this.
+        .net_receive, .net_read, .net_write, .net_send, .device_io_control => unreachable,
     };
 }
 
