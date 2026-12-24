@@ -3,8 +3,8 @@
 //! baseline `Io.Threaded` function on the offload pool while the calling fiber parks.
 //!
 //! `operate` is the fallback of `src/submit.zig`: its thunk serves blocking files,
-//! `device_io_control` and handles the registry does not know; `submit` serves `net_receive` on
-//! a registered socket and non-blocking file streams natively over it.
+//! `device_io_control` and handles the registry does not know; `submit` serves the `net_*`
+//! operations on a registered socket and non-blocking file streams natively over it.
 //!
 //! Purpose: a forwarded call blocks its thread in the kernel, and the one carrier runs every
 //! fiber, so one call freezes them all. The thunk submits the call to `Offload` and parks; the
@@ -20,6 +20,8 @@
 //! lock, `process*`, `child*` but `childWait`, `netLookup`, `now`, `random*`, and the cheap or
 //! unblocking calls in `kept_on_carrier`) are in the ADR with their reasons; `netLookup` also
 //! fills a queue through the baseline's futexes, which sirocco's native futex table never sees.
+//! `inheritParentDir` and `inheritParentFile` (new in Zig 0.17) are one `fcntl` each on a
+//! descriptor the process already has: they never block, so they are forwarded on the carrier.
 //!
 //! A started call cannot be interrupted: a `netAccept` or read that never completes holds its
 //! worker, and a `cancel` or `Group.cancel` of its task waits for it. The cancel is not lost, it
@@ -45,7 +47,8 @@ const assert_always = stdx.assert_always;
 // hand-offs cost far more than they do, and the ones that wake or release others (`netShutdown`,
 // the closes, `fileUnlock`) must never queue behind workers parked in a read or an accept. The
 // memory-map create/resize/destroy calls allocate from the runtime's `gpa`, which the carrier
-// uses too, and `netWriteFile` is a TODO panic in std.
+// uses too, and `netWriteFile` returns `error.Unimplemented` at once in std (`Stream.Writer` then
+// copies through `net_write`).
 const kept_on_carrier = [_][]const u8{
     "netLookup",
     "netWriteFile",
@@ -85,14 +88,15 @@ pub fn install(vtable: *Io.VTable) void {
     @setEvalBranchQuota(100_000);
     assert(Sched.supported);
     var installed_count: u32 = 0;
-    inline for (@typeInfo(Io.VTable).@"struct".fields) |field| {
-        if (comptime is_offloaded(field.name)) {
-            @field(vtable, field.name) = Thunk(field.name).call;
+    const slots = @typeInfo(Io.VTable).@"struct".field_names;
+    inline for (slots) |name| {
+        if (comptime is_offloaded(name)) {
+            @field(vtable, name) = Thunk(name).call;
             installed_count += 1;
         }
     }
     assert(installed_count > 0);
-    assert(installed_count < @typeInfo(Io.VTable).@"struct".fields.len);
+    assert(installed_count < slots.len);
 }
 
 fn SlotFn(comptime name: []const u8) type {
@@ -104,7 +108,7 @@ pub fn ReturnOf(comptime name: []const u8) type {
 }
 
 fn ParamOf(comptime name: []const u8, comptime index: usize) type {
-    return @typeInfo(SlotFn(name)).@"fn".params[index].type.?;
+    return @typeInfo(SlotFn(name)).@"fn".param_types[index].?;
 }
 
 fn has_canceled(comptime Return: type) bool {
@@ -112,9 +116,9 @@ fn has_canceled(comptime Return: type) bool {
         .error_union => |union_info| union_info.error_set,
         else => return false,
     };
-    const errors = @typeInfo(set).error_set orelse return false;
-    for (errors) |err| {
-        if (std.mem.eql(u8, err.name, "Canceled")) return true;
+    const error_names = @typeInfo(set).error_set.error_names orelse return false;
+    for (error_names) |error_name| {
+        if (std.mem.eql(u8, error_name, "Canceled")) return true;
     }
     return false;
 }
@@ -122,7 +126,7 @@ fn has_canceled(comptime Return: type) bool {
 /// The function installed in the `name` slot; `call` has exactly the slot's type. One arity per
 /// case because Zig cannot declare a function body over a computed parameter list.
 pub fn Thunk(comptime name: []const u8) type {
-    const arity = @typeInfo(SlotFn(name)).@"fn".params.len;
+    const arity = @typeInfo(SlotFn(name)).@"fn".param_types.len;
     const Return = ReturnOf(name);
     return switch (arity) {
         2 => struct {
@@ -207,9 +211,10 @@ fn run(comptime name: []const u8, userdata: ?*anyopaque, args: anytype) ReturnOf
 
 test "every offloaded slot's thunk has exactly the slot's type" {
     @setEvalBranchQuota(100_000);
-    inline for (@typeInfo(Io.VTable).@"struct".fields) |field| {
-        if (comptime is_offloaded(field.name)) {
-            try std.testing.expect(@TypeOf(&Thunk(field.name).call) == field.type);
+    const slots = @typeInfo(Io.VTable).@"struct";
+    inline for (slots.field_names, slots.field_types) |name, Slot| {
+        if (comptime is_offloaded(name)) {
+            try std.testing.expect(@TypeOf(&Thunk(name).call) == Slot);
         }
     }
 }
@@ -224,11 +229,11 @@ test "the offloaded set is the blocking set and nothing else" {
         "fileWriteFilePositional",
         "netAccept",
         "netConnectIp",
-        "netRead",
-        "netWrite",
-        "netSend",
     };
-    inline for (offloaded) |name| try std.testing.expect(is_offloaded(name));
+    inline for (offloaded) |name| {
+        try std.testing.expect(@hasField(Io.VTable, name));
+        try std.testing.expect(is_offloaded(name));
+    }
 
     const kept = [_][]const u8{
         "netLookup",
@@ -256,8 +261,13 @@ test "the offloaded set is the blocking set and nothing else" {
         "futexWait",
         "progressParentFile",
         "processCurrentPath",
+        "inheritParentDir",
+        "inheritParentFile",
     };
-    inline for (kept) |name| try std.testing.expect(!is_offloaded(name));
+    inline for (kept) |name| {
+        try std.testing.expect(@hasField(Io.VTable, name));
+        try std.testing.expect(!is_offloaded(name));
+    }
 }
 
 test "only error sets that carry Canceled get a pre-submit cancel check" {
@@ -265,7 +275,6 @@ test "only error sets that carry Canceled get a pre-submit cancel check" {
     try std.testing.expect(has_canceled(ReturnOf("operate")));
     try std.testing.expect(has_canceled(ReturnOf("netAccept")));
     try std.testing.expect(!has_canceled(ReturnOf("dirClose")));
-    // `netSend` returns `struct { ?SendError, usize }`, not an error union, and `SendError` has
-    // no `Canceled`: there is nothing to deliver before submit.
-    try std.testing.expect(!has_canceled(ReturnOf("netSend")));
+    // `now` returns a value, not an error union: there is nothing to deliver before submit.
+    try std.testing.expect(!has_canceled(ReturnOf("now")));
 }

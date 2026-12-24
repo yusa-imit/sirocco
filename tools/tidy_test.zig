@@ -51,7 +51,7 @@ fn hasRule(violations: []const tidy.Violation, rule: tidy.Rule) bool {
 
 test "tidy: line_length flags a line over 100 columns" {
     const gpa = std.testing.allocator;
-    const long_line = "a" ** 101;
+    const long_line: [101]u8 = @splat('a');
     const source = try std.fmt.allocPrint(gpa, "//! header\n{s}\n", .{long_line});
     defer gpa.free(source);
 
@@ -65,7 +65,7 @@ test "tidy: line_length flags a line over 100 columns" {
 
 test "tidy: line_length does not flag a line at exactly 100 columns (boundary)" {
     const gpa = std.testing.allocator;
-    const max_line = "a" ** 100;
+    const max_line: [100]u8 = @splat('a');
     const source = try std.fmt.allocPrint(gpa, "//! header\n{s}\n", .{max_line});
     defer gpa.free(source);
 

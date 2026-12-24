@@ -299,7 +299,7 @@ fn receive_once(io: Io, udp: Udp, protection: Io.CancelProtection) ReceiveOutcom
     };
     const previous = io.swapCancelProtection(protection);
     var buffer: [16]u8 = undefined;
-    if (receive_into(io, udp, &buffer, .{}, "x" ** 16)) |got| {
+    if (receive_into(io, udp, &buffer, .{}, &@as([16]u8, @splat('x')))) |got| {
         out.len = got.len;
         out.failed = got.kind != .none;
     } else |err| switch (err) {

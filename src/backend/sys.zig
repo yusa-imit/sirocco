@@ -202,7 +202,7 @@ pub fn socket_error(fd: fd_t) Error!void {
     assert(len == @sizeOf(c_int));
     if (value == 0) return;
     const code: u16 = @intCast(value);
-    return fail(@enumFromInt(code));
+    return fail(@fromBackingInt(@intCast(code)));
 }
 
 pub fn socket_name(fd: fd_t, out: *Addr) Error!void {
@@ -236,8 +236,8 @@ pub fn poll_block(fd: fd_t, interest: Interest) void {
     }
 }
 
-/// What the data-path calls (`readv`, `sendmsg`, `shutdown`) report: the names of the `Io.net`
-/// read, write, send and shutdown error sets, so `src/net_data.zig` narrows by name.
+/// What the data-path calls (`recvmsg`, `sendmsg`, `shutdown`) report: the names of the
+/// `Io.Operation` `net_*` and `Io.net` shutdown error sets, so `src/net_data.zig` narrows by name.
 /// `WouldBlock` means "arm the poller and retry"; `Interrupted` is `EINTR` past `attempts_max`.
 pub const DataError = error{
     WouldBlock,
@@ -246,7 +246,7 @@ pub const DataError = error{
     ConnectionAborted,
     SocketUnconnected,
     SystemResources,
-    Timeout,
+    ConnectionTimedOut,
     NetworkDown,
     NetworkUnreachable,
     HostUnreachable,
@@ -268,20 +268,7 @@ pub const ShutdownHow = enum { recv, send, both };
 
 /// The argument type of `iovcnt` on this target (`c_uint` on libc, `u32` or `i32` elsewhere).
 fn IovCount(comptime function: anytype) type {
-    return @typeInfo(@TypeOf(function)).@"fn".params[2].type.?;
-}
-
-/// One `readv`: the bytes read, 0 at end of stream. Precondition: `1 <= iov.len <= iovecs_max`.
-pub fn readv(fd: fd_t, iov: []const posix.iovec) DataError!usize {
-    assert(fd >= 0);
-    assert(iov.len >= 1);
-    assert(iov.len <= iovecs_max);
-    const count: IovCount(system.readv) = @intCast(iov.len);
-    const stamp = profile.begin();
-    const rc = retried(system.readv, .{ fd, iov.ptr, count });
-    profile.end(.socket_read, stamp);
-    if (posix.errno(rc) != .SUCCESS) return data_fail(posix.errno(rc));
-    return @intCast(rc);
+    return @typeInfo(@TypeOf(function)).@"fn".param_types[2].?;
 }
 
 /// One `sendmsg` with `MSG_NOSIGNAL` added to `flags`: the bytes the kernel took, which may be
@@ -313,10 +300,12 @@ pub var recvmsg_calls: std.atomic.Value(u32) = .init(0);
 
 /// One `recvmsg` with `MSG_NOSIGNAL` added to `flags`: the bytes received (0 is an empty
 /// datagram or end of stream). The caller fills `msg` (name, iovec, control) and reads the kernel's
-/// updates (`namelen`, `controllen`, `flags`) afterwards. Precondition: `msg.iovlen == 1`.
+/// updates (`namelen`, `controllen`, `flags`) afterwards. Precondition: `1 <= msg.iovlen <=
+/// iovecs_max`.
 pub fn recvmsg(fd: fd_t, msg: *posix.msghdr, flags: u32) DataError!usize {
     assert(fd >= 0);
-    assert(msg.iovlen == 1);
+    assert(msg.iovlen >= 1);
+    assert(msg.iovlen <= iovecs_max);
     if (builtin.is_test) _ = recvmsg_calls.fetchAdd(1, .monotonic);
     const stamp = profile.begin();
     const rc = retried(system.recvmsg, .{ fd, msg, flags | posix.MSG.NOSIGNAL });
@@ -414,7 +403,7 @@ fn data_fail(errno: posix.E) DataError {
         .CONNABORTED => error.ConnectionAborted,
         .NOTCONN, .PIPE => error.SocketUnconnected,
         .NOBUFS, .NOMEM => error.SystemResources,
-        .TIMEDOUT => error.Timeout,
+        .TIMEDOUT => error.ConnectionTimedOut,
         .NETDOWN => error.NetworkDown,
         .NETUNREACH => error.NetworkUnreachable,
         .HOSTUNREACH => error.HostUnreachable,
@@ -435,7 +424,9 @@ pub fn addr_from_ip(ip: std.Io.net.IpAddress) Addr {
     switch (ip) {
         .ip4 => |ip4| {
             const in: *posix.sockaddr.in = @ptrCast(&addr.storage);
-            in.* = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @bitCast(ip4.bytes) };
+            // Memory layout, not `@bitCast`: `sin_addr` holds the bytes in network order.
+            const raw: *align(1) const u32 = @ptrCast(&ip4.bytes);
+            in.* = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = raw.* };
             addr.len = @sizeOf(posix.sockaddr.in);
         },
         .ip6 => |ip6| {
@@ -461,7 +452,8 @@ pub fn addr_to_ip(addr: *const Addr) ?std.Io.net.IpAddress {
         posix.AF.INET => {
             const in: *const posix.sockaddr.in = @ptrCast(&addr.storage);
             const port = std.mem.bigToNative(u16, in.port);
-            return .{ .ip4 = .{ .bytes = @bitCast(in.addr), .port = port } };
+            const bytes: *const [4]u8 = @ptrCast(&in.addr);
+            return .{ .ip4 = .{ .bytes = bytes.*, .port = port } };
         },
         posix.AF.INET6 => {
             const in6: *const posix.sockaddr.in6 = @ptrCast(&addr.storage);
@@ -534,7 +526,7 @@ var interrupts_left: u32 = 0;
 fn flaky_call() c_int {
     if (interrupts_left == 0) return 0;
     interrupts_left -= 1;
-    std.c._errno().* = @intFromEnum(posix.E.INTR);
+    std.c._errno().* = @backingInt(posix.E.INTR);
     return -1;
 }
 
@@ -645,7 +637,7 @@ test "address conversion round-trips and rejects unusable unix paths" {
     try testing.expect(addr_from_unix("/tmp/x.sock") != null);
     try testing.expect(addr_from_unix("") == null);
     try testing.expect(addr_from_unix("\x00abstract") == null);
-    const long = [_]u8{'a'} ** 200;
+    const long: [200]u8 = @splat('a');
     try testing.expect(addr_from_unix(&long) == null);
 }
 
@@ -660,7 +652,7 @@ test "data_fail maps every errno it names to its exact variant and the rest to U
         .{ .errno = .PIPE, .expect = error.SocketUnconnected },
         .{ .errno = .NOBUFS, .expect = error.SystemResources },
         .{ .errno = .NOMEM, .expect = error.SystemResources },
-        .{ .errno = .TIMEDOUT, .expect = error.Timeout },
+        .{ .errno = .TIMEDOUT, .expect = error.ConnectionTimedOut },
         .{ .errno = .NETDOWN, .expect = error.NetworkDown },
         .{ .errno = .NETUNREACH, .expect = error.NetworkUnreachable },
         .{ .errno = .HOSTUNREACH, .expect = error.HostUnreachable },

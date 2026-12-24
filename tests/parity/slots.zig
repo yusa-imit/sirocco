@@ -1,4 +1,4 @@
-//! Coverage table for the 109 `std.Io.VTable` slots (PRD §8, plan 002 item 3).
+//! Coverage table for the 106 `std.Io.VTable` slots (PRD §8, plan 002 item 3).
 //!
 //! Every slot name appears in exactly one of three lists: `native` (sirocco's own implementation,
 //! with a parity test), `delegated` (forwarded to `Io.Threaded`; trivially passes today, so the
@@ -30,9 +30,11 @@ pub const Divergence = struct {
 /// `tests/parity/concurrency.zig`, `cancel.zig`, `group.zig`; the futex trio: `futex.zig` and
 /// `futex_sync.zig` (std's `Mutex`/`Condition`/`Event` on top of it); `sleep`: `time.zig`;
 /// the seven socket-creating `net*` slots and `netClose`
-/// (the registry's bookkeeping, plan 004 item 4): `net.zig`; the data path (`netRead`,
-/// `netWrite`, `netSend`, `netShutdown`, plan 004 item 5): `net_data.zig`. `operate` is divergent
-/// (below): `operate.zig`; the three `batch*` slots are divergent too: `batch.zig`.
+/// (the registry's bookkeeping, plan 004 item 4): `net.zig`; `netShutdown` and the data path
+/// (plan 004 item 5; `net_read`, `net_write` and `net_send` are operations of `operate` since Zig
+/// 0.17): `net_data.zig`, with ancillary data in `net_data_control.zig`. `operate` is divergent
+/// (below): `operate.zig`; the three `batch*` slots are divergent too: `batch.zig`, and
+/// `batch_stream.zig` for stream reads, writes and sends.
 pub const native: []const []const u8 = &.{
     "async",
     "concurrent",
@@ -58,9 +60,6 @@ pub const native: []const []const u8 = &.{
     "netConnectUnix",
     "netSocketCreatePair",
     "netClose",
-    "netRead",
-    "netWrite",
-    "netSend",
     "netShutdown",
 };
 
@@ -129,12 +128,12 @@ pub const delegated: []const []const u8 = &.{
     "processSetCurrentDir",
     "processSetCurrentPath",
     "processReplace",
-    "processReplacePath",
     "processSpawn",
-    "processSpawnPath",
     "childWait",
     "childKill",
     "progressParentFile",
+    "inheritParentDir",
+    "inheritParentFile",
     "now",
     "clockResolution",
     "random",
@@ -160,7 +159,7 @@ pub const divergent: []const Divergence = &.{
         .name = "batchAwaitAsync",
         .contract = "Io.VTable.batchAwaitAsync doc comment: \"This function provides " ++
             "opportunity for the implementation to introduce concurrency into the batched " ++
-            "operations\" (Io.Batch.awaitAsync). A batch of registered-socket `net_receive`s " ++
+            "operations\" (Io.Batch.awaitAsync). A batch of registered-socket operations " ++
             "and non-blocking file streams awaited on a fiber of an evented backend waits in " ++
             "wheel slices that leave the carrier free (plan 004 item 8); any other batch is " ++
             "Io.Threaded's.",
@@ -194,12 +193,12 @@ pub fn audit(
     comptime divergent_entries: []const Divergence,
 ) ?[]const u8 {
     @setEvalBranchQuota(1_000_000);
-    const fields = @typeInfo(Io.VTable).@"struct".fields;
-    comptime assert(fields.len == 109);
-    inline for (fields) |field| {
-        const listed = occurrences(field.name, native_names, delegated_names, divergent_entries);
-        if (listed == 0) return "slot `" ++ field.name ++ "` is in no list";
-        if (listed > 1) return "slot `" ++ field.name ++ "` is listed more than once";
+    const slot_names = @typeInfo(Io.VTable).@"struct".field_names;
+    comptime assert(slot_names.len == 106);
+    inline for (slot_names) |name| {
+        const listed = occurrences(name, native_names, delegated_names, divergent_entries);
+        if (listed == 0) return "slot `" ++ name ++ "` is in no list";
+        if (listed > 1) return "slot `" ++ name ++ "` is listed more than once";
     }
     for (native_names) |name| {
         if (!@hasField(Io.VTable, name)) return "native list names a non-slot: " ++ name;
@@ -241,9 +240,9 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.find(u8, haystack, needle) != null;
 }
 
-test "the shipped table accounts for all 109 slots" {
+test "the shipped table accounts for all 106 slots" {
     comptime assert(audit(native, delegated, divergent) == null);
-    try std.testing.expectEqual(@as(usize, 109), native.len + delegated.len + divergent.len);
+    try std.testing.expectEqual(@as(usize, 106), native.len + delegated.len + divergent.len);
 }
 
 test "removing a name from the table is reported" {

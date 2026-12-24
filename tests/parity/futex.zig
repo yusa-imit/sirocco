@@ -136,6 +136,9 @@ test "futex: a wait on a changed value returns, on both Io values, in and out of
 test "futex: a timed-out wait reports error.Timeout through Event.waitTimeout, as the baseline" {
     try run_modes(8, struct {
         fn scenario(rt: *Runtime) anyerror!void {
+            // `waitTimeout` reads the clock through `io` since Zig 0.17, and `now` is still a
+            // delegated slot: under `.fail` it is `Io.failing`'s, which stands at 0 forever.
+            rt.vtable.now = rt.baselineIo().vtable.now;
             try harness.expectSameResult(rt, async_event_times_out, .{});
             try harness.expectSameResult(rt, async_event_already_set, .{});
             try harness.expectSameResultInFiber(rt, event_times_out, .{});
