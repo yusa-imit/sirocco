@@ -10,15 +10,15 @@
 
 왕국의 서버 제품(silica, zoltraak)과 도구(zr, sailor)가 각자 TCP 서버, 커넥션 처리, TLS, HTTP 클라이언트를 따로 구현하고 있었다.
 
-Zig 0.16.0은 `std.Io` — 런타임 vtable 값(`Io = struct { userdata: ?*anyopaque, vtable: *const VTable }`, 109개 슬롯)을 도입했다. `std.net`은 삭제되었고, `std.fs`/`std.time`/`std.Thread` 동기화 프리미티브 대부분이 `Io.net`, `Io.Dir`/`Io.File`, `Io.Clock`, `Io.Mutex`/`Io.Group`/`Io.Queue`로 재편되었다. `std.http.Client`와 `std.crypto.tls.Client`도 같은 vtable로 디스패치한다. 왕국의 다섯 소비자(silica, zoltraak, zr, sailor, synod) 모두 `io: std.Io`를 받는 방향으로 이미 마이그레이션 중이다.
+Zig 0.16.0은 `std.Io` — 런타임 vtable 값(`Io = struct { userdata: ?*anyopaque, vtable: *const VTable }`, 당시 109개 슬롯, 0.17.1에서는 106개)을 도입했다. `std.net`은 삭제되었고, `std.fs`/`std.time`/`std.Thread` 동기화 프리미티브 대부분이 `Io.net`, `Io.Dir`/`Io.File`, `Io.Clock`, `Io.Mutex`/`Io.Group`/`Io.Queue`로 재편되었다. `std.http.Client`와 `std.crypto.tls.Client`도 같은 vtable로 디스패치한다. 왕국의 다섯 소비자(silica, zoltraak, zr, sailor, synod) 모두 `io: std.Io`를 받는 방향으로 이미 마이그레이션 중이다.
 
-즉, sirocco가 원래 만들려던 것(완성 기반 이벤트 루프, 취소 1급 지원, 명시적 데드라인)을 std가 이미 인터페이스로 정의했다. 문제는 남아 있다: 0.16.0 pinned 툴체인 기준으로 std가 제공하는 evented `Io` 구현체 중 네트워킹이 실제로 동작하는 것이 하나도 없다.
+즉, sirocco가 원래 만들려던 것(완성 기반 이벤트 루프, 취소 1급 지원, 명시적 데드라인)을 std가 이미 인터페이스로 정의했다. 문제는 남아 있다: pinned 툴체인인 0.17.1에서도 std가 제공하는 evented `Io` 구현체 중 네트워킹이 실제로 동작하는 것이 하나도 없다.
 
 | 구현체 | 컴파일 | 네트워킹 | 비고 |
 |---|---|---|---|
 | `Io.Threaded` | O | 완전 | 스레드풀 기반. 유일하게 출하 가능한 std `Io` |
-| `Io.Dispatch` (Darwin `Evented`) | O | 모든 `net*` 슬롯이 `…Unavailable` | GCD 기반 |
-| `Io.Uring` (Linux `Evented`) | **X** | 모든 `net*` 슬롯이 `…Unavailable` | 에러셋 불일치, `Uring.zig:2732`, `:3157` |
+| `Io.Dispatch` (Darwin `Evented`) | **X** (0.16.0에서는 O) | `netClose` 외 모든 `net*` 슬롯이 `…Unavailable`, `net_*` 연산은 `@panic("TODO …")` | GCD 기반. `Io.Operation`에 없는 `net_accept` 참조, `Dispatch.zig:2137` |
+| `Io.Uring` (Linux `Evented`) | **X** | `netBindIp`·`netClose`·`netShutdown`과 단일 `net_receive`만 구현. listen/accept/connect는 `…Unavailable`, `net_read`/`net_write`/`net_send`는 TODO | `Io.Operation`에 없는 `net_accept` 참조, `Uring.zig:2405`, `:2528` |
 | `Io.Kqueue` (BSD `Evented`) | **X** | 실제 `net*` 구현 있음 | `fileWriteStreaming` 참조 — 현재 `VTable`엔 없는 슬롯 |
 
 sirocco가 존재하는 이유는 "이벤트 루프를 만드는 것"이 아니라 이 공백 — 어떤 플랫폼에서도 네트워킹이 동작하는 evented `Io`가 pinned 툴체인에 없다는 것 — 을 메우는 것이다.

@@ -25,6 +25,11 @@ exemption recorded in `citadel/protocol/VERSIONING.md`.
   on the poller, as `net_receive` does.
 - As in `Io.Threaded` 0.17.1, a `net_send` canceled after its first message returns the count it
   sent and leaves the cancel request pending; it was `error.Canceled` with the count.
+- std's `BindOptions.ip6_only` is now `?bool`, default `null`. A bind that leaves it `null` is
+  served natively; an explicit `true` or `false` goes to `Io.Threaded`, so that socket is not on
+  the poller. In 0.16 `false` was the default and was native: code that spells it out should drop
+  it. On an IPv4 address an explicit value makes std 0.17.1 fail the bind (on macOS `EINVAL`,
+  which panics in debug builds).
 - `Sched.run_until` reads `inbox_version` before the stop flag and reads the flag atomically, and
   `task_publish` raises `driver_stop` with an atomic store: a finisher on a peer carrier that
   raises the flag and notifies between the two reads no longer leaves the driver asleep on the
