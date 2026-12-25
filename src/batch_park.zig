@@ -1,25 +1,27 @@
-//! sirocco.batch_park — the parked wait of a batch of `net_receive`s on registered sockets (plan
-//! 005 item 5, ADR 0004 section 6): an idle batch sits on the poller and the wheel and makes no
-//! syscall until an event, a cancel, a close or its deadline wakes it.
+//! sirocco.batch_park — the parked wait of a batch of socket operations (`net_receive`,
+//! `net_read`, `net_write`, `net_send`) on registered sockets (plan 005 item 5, ADR 0004 section
+//! 6): an idle batch sits on the poller and the wheel and makes no syscall until an event, a
+//! cancel, a close or its deadline wakes it.
 //!
 //! Purpose: `wait` sweeps once with `try_once` (a datagram that is already there completes with no
 //! registration at all). When nothing completed, one round binds a `Sched.Waiter` to every
 //! pending operation (the fiber's own node first, then spares from `Sched.waiter_acquire`), joins
-//! each socket's read list through `Registry.batch_enter`, arms the batch deadline on the wheel and
-//! parks. `wait.outcome` is a claim: the first of an event, a cancel, the wheel and a close from
-//! another thread to move it off `.waiting` wins and wakes the fiber; each node says what became
-//! of its own socket. The resumed fiber disarms the wheel, runs `Registry.leave` on every node,
-//! retries only the `.ready` ones, completes `.closed` and `.closing` ones with
-//! `SocketUnconnected` (after `closing_finish`), and returns the spares to the pool.
+//! the list of each operation's socket and direction (`batch_sweep.socket_wait`) through
+//! `Registry.batch_enter`, arms the batch deadline on the wheel and parks. `wait.outcome` is a
+//! claim: the first of an event, a cancel, the wheel and a close from another thread to move it
+//! off `.waiting` wins and wakes the fiber; each node says what became of its own socket. The
+//! resumed fiber disarms the wheel, runs `Registry.leave` on every node, retries only the
+//! `.ready` ones, completes `.closed` and `.closing` ones with `SocketUnconnected` (after
+//! `closing_finish`), and returns the spares to the pool.
 //!
 //! Results, as `Io.Threaded`'s: `.canceled` is `Canceled` (the `.ready` operations are not read,
 //! so no datagram is consumed by a call that reports no result); a wake with a completion
 //! returns; `.timed_out` with nothing completed is `Timeout`; any other wake with nothing
 //! completed (a datagram that another reader took, say) parks again, bounded by `rounds_max`.
 //!
-//! Sketch, for N pending operations: the entry sweep costs N `recvmsg`; an idle wait then costs N
-//! arms and N disarms (kqueue/epoll syscalls) and nothing else, where the sliced wait cost N
-//! `recvmsg` every 50 us to 2 ms. A wake costs one `recvmsg` per ready node. No allocation.
+//! Sketch, for N pending operations: the entry sweep costs N `recvmsg` or `sendmsg`; an idle wait
+//! then costs N arms and N disarms (kqueue/epoll syscalls) and nothing else, where the sliced wait
+//! cost N such calls every 50 us to 2 ms. A wake costs one call per ready node. No allocation.
 //!
 //! Limits: a batch of more than `ops_max` operations, or more than the free spares plus the
 //! fiber's own node, is not served here (`src/batch.zig` forwards it whole to the baseline). The
@@ -40,7 +42,6 @@ const Waiter = Sched.Waiter;
 const assert = stdx.assert;
 const assert_always = stdx.assert_always;
 const OptionalIndex = Io.Operation.OptionalIndex;
-const NetReceive = Io.Operation.NetReceive;
 
 /// Most operations one parked batch holds: the size of the node array on the fiber's stack.
 pub const ops_max: u32 = 128;
@@ -60,9 +61,9 @@ const Held = struct {
 };
 
 /// Waits until an operation of `b` completes, the deadline passes or a cancel arrives.
-/// Preconditions: on a fiber, `timeout` on the wall wheel, every submitted operation a
-/// `net_receive` on a registered socket, at most `ops_max` of them and no more than the free
-/// spares plus one (`served_task` checked it).
+/// Preconditions: on a fiber, `timeout` on the wall wheel, every submitted operation a socket
+/// operation on a registered socket, at most `ops_max` of them and no more than the free spares
+/// plus one (`served_task` checked it).
 pub fn wait(
     rt: *Runtime,
     task: *concurrency.Task,
@@ -178,9 +179,9 @@ fn park_round(
     return outcome;
 }
 
-/// Joins the read list of every pending operation's socket, in order. Stops at the first socket
+/// Joins the waiter list of every pending operation's socket, in order. Stops at the first socket
 /// that cannot be joined (closed, or the poller refused), completes that operation with the
-/// error `submit.receive` would report and claims the fiber itself: false means the caller must
+/// error a parked `operate` would report and claims the fiber itself: false means the caller must
 /// not park. When another thread's close already claimed the fiber the claim here is lost and the
 /// caller parks (true), to be woken at once: that close's `unpark_foreign` is on the way and
 /// needs the fiber to park, or it would hand a running fiber to the ready queue.
@@ -193,22 +194,23 @@ fn enter_all(rt: *Runtime, fiber: *Sched.Fiber, b: *Io.Batch, held: *Held) bool 
         if (index == .none) break;
         const storage = &b.storage[index.toIndex()];
         const next = storage.submission.node.next;
-        const o = storage.submission.operation.net_receive;
+        const operation = storage.submission.operation;
+        const want = batch_sweep.socket_wait(operation).?; // `served_task` parks no other kind.
         const node = node_for(rt, fiber, held);
-        const entered = rt.sockets.batch_enter(&rt.sched, o.socket_handle, .read, node);
+        const entered = rt.sockets.batch_enter(&rt.sched, want.fd, want.interest, node);
         if (entered == .parked) {
             held.bound += 1;
             prev = index;
             index = next;
             continue;
         }
-        const failure: NetReceive.Result = switch (entered) {
-            .gone => .{ error.SocketUnconnected, 0 },
-            .resources => .{ error.SystemResources, 0 },
+        const failure: batch_sweep.SocketFailure = switch (entered) {
+            .gone => error.SocketUnconnected,
+            .resources => error.SystemResources,
             .parked => unreachable, // Handled above.
         };
         batch_sweep.unlink_submitted(b, prev, index, next);
-        batch_sweep.complete(b, index, .{ .net_receive = failure });
+        batch_sweep.complete(b, index, batch_sweep.socket_failed(operation, failure));
         if (!Sched.claim(fiber, .woken)) return true; // A foreign close won; park for its wake.
         assert(fiber.wait.outcome != .waiting);
         return false;
@@ -251,17 +253,18 @@ fn settle(rt: *Runtime, b: *Io.Batch, held: *const Held, retry: bool) void {
         if (index == .none or node_index == held.bound) break;
         const storage = &b.storage[index.toIndex()];
         const next = storage.submission.node.next;
-        const o = storage.submission.operation.net_receive;
+        const operation = storage.submission.operation;
         const node = held.nodes[node_index];
         node_index += 1;
-        const closed: Io.Operation.Result = .{ .net_receive = .{ error.SocketUnconnected, 0 } };
+        const closed = batch_sweep.socket_failed(operation, error.SocketUnconnected);
         const result: ?Io.Operation.Result = switch (node.outcome) {
             .idle => null,
-            .ready => if (retry) batch_sweep.try_once(rt, storage.submission.operation) else null,
+            .ready => if (retry) batch_sweep.try_once(rt, operation) else null,
             .closed => closed,
             .closing => finish: {
-                if (rt.sockets.closing_finish(&rt.sched, o.socket_handle, .read)) {
-                    net.close_baseline(rt, o.socket_handle);
+                const want = batch_sweep.socket_wait(operation).?;
+                if (rt.sockets.closing_finish(&rt.sched, want.fd, want.interest)) {
+                    net.close_baseline(rt, want.fd);
                 }
                 break :finish closed;
             },

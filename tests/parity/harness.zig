@@ -49,8 +49,8 @@ fn expect_same_result(
     comptime placement: Placement,
 ) !void {
     const fn_info = @typeInfo(@TypeOf(call)).@"fn";
-    comptime assert(fn_info.params.len == args.len + 1);
-    comptime assert(fn_info.params[0].type == std.Io);
+    comptime assert(fn_info.param_types.len == args.len + 1);
+    comptime assert(fn_info.param_types[0] == std.Io);
 
     const native_io = rt.io();
     const baseline_io = rt.baselineIo();

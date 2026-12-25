@@ -26,7 +26,7 @@ pub const Counter = enum(u8) {
     fiber_switch,
 };
 
-pub const counter_count: u32 = @typeInfo(Counter).@"enum".fields.len;
+pub const counter_count: u32 = @typeInfo(Counter).@"enum".field_names.len;
 
 pub const enabled: bool = blk: {
     const root = @import("root");
@@ -66,7 +66,7 @@ pub fn end(counter: Counter, stamp: Stamp) void {
     if (!enabled) return;
     const stop = clock_ns();
     assert(stop >= stamp);
-    const index = @intFromEnum(counter);
+    const index = @backingInt(counter);
     _ = elapsed_ns_total[index].fetchAdd(stop - stamp, .monotonic);
     _ = calls_total[index].fetchAdd(1, .monotonic);
 }
@@ -74,7 +74,7 @@ pub fn end(counter: Counter, stamp: Stamp) void {
 /// Counts one event of `counter` without timing it.
 pub fn count(counter: Counter) void {
     if (!enabled) return;
-    _ = calls_total[@intFromEnum(counter)].fetchAdd(1, .monotonic);
+    _ = calls_total[@backingInt(counter)].fetchAdd(1, .monotonic);
 }
 
 pub fn snapshot() Snapshot {
@@ -102,8 +102,8 @@ test "a disabled build records nothing and a snapshot delta subtracts" {
     const change = snapshot().delta(before);
     // The test binary's root does not declare `sirocco_profile`.
     try std.testing.expect(!enabled);
-    try std.testing.expectEqual(@as(u64, 0), change.calls[@intFromEnum(Counter.kevent_wait)]);
-    try std.testing.expectEqual(@as(u64, 0), change.calls[@intFromEnum(Counter.fiber_switch)]);
+    try std.testing.expectEqual(@as(u64, 0), change.calls[@backingInt(Counter.kevent_wait)]);
+    try std.testing.expectEqual(@as(u64, 0), change.calls[@backingInt(Counter.fiber_switch)]);
 }
 
 test "delta is the difference of two snapshots" {

@@ -23,8 +23,8 @@ test "clockResolution agrees with the baseline for every clock" {
     var rt = try fixtures.init_runtime(.forward);
     defer rt.deinit();
 
-    inline for (@typeInfo(Io.Clock).@"enum".fields) |field| {
-        const clock: Io.Clock = @enumFromInt(field.value);
+    inline for (@typeInfo(Io.Clock).@"enum".field_values) |value| {
+        const clock: Io.Clock = @fromBackingInt(@intCast(value));
         try harness.expectSameResult(&rt, resolution, .{clock});
         try harness.expectSameResultInFiber(&rt, resolution, .{clock});
     }

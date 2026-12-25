@@ -9,6 +9,27 @@ exemption recorded in `citadel/protocol/VERSIONING.md`.
 
 ### Changed
 
+- **Breaking:** migrated to Zig 0.17.1 (`minimum_zig_version`); 0.16 toolchains no longer build
+  sirocco. No declaration of `Runtime` or its `Options` changed. What a consumer meets is std's
+  own `Io` change: code that called the `netRead`, `netWrite` or `netSend` slots directly calls
+  `io.operate` or the `Io.net` methods, and some errors have new names. A socket the peer stopped
+  answering is `error.ConnectionTimedOut` (a read gave `error.Timeout`, a write or send
+  `error.Unexpected`), a bind the user may not do is `error.AccessDenied`, and a Unix connect
+  nobody listens to is `error.ConnectionRefused` (both were `error.Unexpected`).
+- `std.Io.VTable` has 106 slots in 0.17.1, down from 109. `netRead`, `netWrite` and `netSend` are
+  now the operations `net_read`, `net_write` and `net_send`, served natively by `operate` on a
+  registered socket, `control` (ancillary data) included. `inheritParentDir` and
+  `inheritParentFile` are new and forwarded to `Io.Threaded` on the calling thread: one `fcntl`.
+- Because they are operations, socket reads, writes and sends can be in an `Io.Batch` and take a
+  deadline (`Io.operateTimeout`, `Socket.sendTimeout`). On a fiber of an evented backend they park
+  on the poller, as `net_receive` does.
+- As in `Io.Threaded` 0.17.1, a `net_send` canceled after its first message returns the count it
+  sent and leaves the cancel request pending; it was `error.Canceled` with the count.
+- std's `BindOptions.ip6_only` is now `?bool`, default `null`. A bind that leaves it `null` is
+  served natively; an explicit `true` or `false` goes to `Io.Threaded`, so that socket is not on
+  the poller. In 0.16 `false` was the default and was native: code that spells it out should drop
+  it. On an IPv4 address an explicit value makes std 0.17.1 fail the bind (on macOS `EINVAL`,
+  which panics in debug builds).
 - `Sched.run_until` reads `inbox_version` before the stop flag and reads the flag atomically, and
   `task_publish` raises `driver_stop` with an atomic store: a finisher on a peer carrier that
   raises the flag and notifies between the two reads no longer leaves the driver asleep on the

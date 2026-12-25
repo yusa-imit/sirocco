@@ -89,7 +89,7 @@ pub fn key(fd: fd_t, interest: Interest) u64 {
     assert(fd >= 0);
     const fd_wide: u64 = @intCast(fd);
     assert(fd_wide < (1 << 62));
-    return (fd_wide << 1) | @intFromEnum(interest);
+    return (fd_wide << 1) | @backingInt(interest);
 }
 
 /// Fixed-capacity open-addressing map `u64 -> u64`: linear probing, Fibonacci hash,

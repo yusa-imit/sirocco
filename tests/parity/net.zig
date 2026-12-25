@@ -5,7 +5,7 @@
 //!
 //! Parity compares `rt.io()` in a fiber against `rt.baselineIo()`; a socket made by one `Io` is
 //! never handed to the other (a registered socket is non-blocking and owned by `rt.io()`). The
-//! data path (`netRead`/`netWrite`) is item 5, so these tests exchange no bytes on registered
+//! data path (`net_read`/`net_write`) is item 5, so these tests exchange no bytes on registered
 //! sockets; the registry-full test, whose sockets are blocking, does.
 
 const std = @import("std");

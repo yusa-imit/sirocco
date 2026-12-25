@@ -8,11 +8,11 @@
 //! `rt.baselineIo()`. A scenario that idles on the batch needs a second fiber to make progress,
 //! so it skips on `.threaded`, where tasks run inline and nothing could ever wake it.
 //!
-//! Oracle caveat (Zig 0.16.0): `Io.Threaded.batchAwaitConcurrent` leaves a `net_receive` that was
-//! ready on entry on the `submitted` list after completing it, so a later await or `Batch.cancel`
-//! trips over it. A comparison against the baseline therefore awaits with `awaitAsync`, or with
-//! `awaitConcurrent` only on operations that are idle at entry; the concurrent form with data
-//! ready at entry is asserted on `rt.io()` alone.
+//! Oracle caveat (Zig 0.16.0 to 0.17.1): `Io.Threaded.batchAwaitConcurrent` leaves a `net_receive`
+//! that was ready on entry on the `submitted` list after completing it, so a later await or
+//! `Batch.cancel` trips over it. A comparison against the baseline therefore awaits with
+//! `awaitAsync`, or with `awaitConcurrent` only on operations that are idle at entry; the
+//! concurrent form with data ready at entry is asserted on `rt.io()` alone.
 
 const std = @import("std");
 const Io = std.Io;

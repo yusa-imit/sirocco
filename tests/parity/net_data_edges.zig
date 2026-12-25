@@ -4,6 +4,7 @@
 //! (pairs, raw slot calls, error kinds) come from `net_data.zig`; the same parity rules apply.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const Runtime = @import("sirocco").Runtime;
@@ -238,6 +239,55 @@ test "a handle the registry does not know is served through the baseline route" 
     try std.testing.expectEqual(@as(u32, 0), rt.sockets.count());
 }
 
+// ---------------------------------------------------------------- partial send, then a cancel
+
+const PartialSend = struct { failed: bool, sent: usize, canceled_after: bool };
+
+const stream_chunk: [256 * 1024]u8 = @splat('s');
+
+/// A one-byte message, then more than the socket holds: the send parks after the first went out.
+fn send_until_full(io: Io, stream: Stream) Io.Cancelable!PartialSend {
+    const to = &stream.socket.address;
+    var messages: [64]Io.net.OutgoingMessage = undefined;
+    messages[0] = .{ .address = to, .data_ptr = &stream_chunk, .data_len = 1 };
+    for (messages[1..]) |*message| {
+        message.* = .{ .address = to, .data_ptr = &stream_chunk, .data_len = stream_chunk.len };
+    }
+    const result = try io.operate(.{ .net_send = .{
+        .socket_handle = stream.socket.handle,
+        .messages = &messages,
+        .flags = .{},
+    } });
+    const failure, const sent = result.net_send;
+    var out: PartialSend = .{ .failed = failure != null, .sent = sent, .canceled_after = false };
+    io.checkCancel() catch {
+        out.canceled_after = true;
+    };
+    return out;
+}
+
+test "a send canceled after its first message reports the count and keeps the request" {
+    // Only Linux takes an address on a connected stream, and a loopback datagram never blocks.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!fibers_supported or !evented) return error.SkipZigTest;
+    var rt = try init_rt();
+    defer rt.deinit();
+
+    const io = rt.io();
+    var making = io.async(connect_pair, .{io});
+    const pair = try making.await(io);
+    defer pair_close(io, pair);
+
+    var sending = io.async(send_until_full, .{ io, pair.client });
+    try std.testing.expectEqual(@as(u32, 1), rt.sched.parked_count);
+    const got = try sending.cancel(io);
+    try std.testing.expect(!got.failed);
+    try std.testing.expect(got.sent >= 1);
+    try std.testing.expect(got.sent < 64);
+    try std.testing.expect(got.canceled_after);
+    try std.testing.expect(!rt.sched.armed_any());
+}
+
 // ---------------------------------------------------------------- (8) allocation
 
 const AllocProbe = struct { before: usize, after: usize };
@@ -251,7 +301,12 @@ fn data_loop(io: Io, pair: Pair, failing: *const std.testing.FailingAllocator) !
     for (0..64) |_| {
         const header = "hdr";
         const client = pair.client.socket.handle;
-        const wrote = try io.vtable.netWrite(io.userdata, client, header, &parts, 3);
+        const wrote = try (try io.operate(.{ .net_write = .{
+            .socket_handle = client,
+            .header = header,
+            .data = &parts,
+            .splat = 3,
+        } })).net_write;
         try std.testing.expect(wrote > 0);
         _ = try raw_read(io, pair.served.socket.handle, &bufs);
     }

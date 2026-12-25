@@ -261,13 +261,13 @@ const Probe = struct {
             @as(f64, @floatFromInt(probe.system_us)) / std.time.us_per_ms,
         });
         var timed_ns: u64 = 0;
-        inline for (@typeInfo(sirocco.profile.Counter).@"enum".fields) |field| {
-            const index = field.value;
+        const counters = @typeInfo(sirocco.profile.Counter).@"enum";
+        inline for (counters.field_names, counters.field_values) |name, index| {
             const elapsed = probe.counters.elapsed_ns[index];
             timed_ns += elapsed;
             const share = 100.0 * @as(f64, @floatFromInt(elapsed)) / wall;
             try out.print("  {s:<13} {d:>12} calls {d:>10.0} ms {d:>6.1}% of wall\n", .{
-                field.name,
+                name,
                 probe.counters.calls[index],
                 @as(f64, @floatFromInt(elapsed)) / std.time.ns_per_ms,
                 share,

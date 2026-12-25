@@ -1,23 +1,24 @@
 //! sirocco.batch — the native `batchAwaitAsync`, `batchAwaitConcurrent` and `batchCancel` slots
-//! on fibers (plan 004 item 8, ADR 0003 section 2c), for a batch of `net_receive` operations on
-//! registered sockets and `file_read_streaming` / `file_write_streaming` operations on files
-//! whose `flags.nonblocking` says their caller made them non-blocking.
+//! on fibers (plan 004 item 8, ADR 0003 section 2c), for a batch of `net_receive`, `net_read`,
+//! `net_write` and `net_send` operations on registered sockets and `file_read_streaming` /
+//! `file_write_streaming` operations on files whose `flags.nonblocking` says their caller made
+//! them non-blocking.
 //!
 //! Scope, stated as a subset: a batch is served here only when it is awaited on a fiber of an
-//! evented runtime and EVERY submitted operation is one of the above (a `net_receive` with exactly
-//! one message slot, on a socket the registry knows). Any other batch (a `device_io_control`, a
+//! evented runtime and EVERY submitted operation is one of the above (a socket the registry knows,
+//! and for a `net_receive` exactly one message slot). Any other batch (a `device_io_control`, a
 //! blocking file, an unregistered handle, several message slots, a CPU-time clock timeout, a call
 //! off a fiber, `.threaded`) is forwarded whole to the embedded `Io.Threaded`, as v0.4.0 did.
 //!
 //! Purpose: a sweep (`src/batch_sweep.zig`) tries each operation once with the non-blocking
-//! syscall `src/submit.zig` already has (`receive_once`, `file_read_once`, `file_write_once`) and
+//! syscall `src/submit.zig` and `src/net_data.zig` already have (the `*_once` functions) and
 //! moves what completed onto the batch's `completed` list, writing the result through
 //! `Io.Operation.Storage` as std's protocol requires. Results are `Io.Threaded`'s: the await
 //! returns once at least one operation completed (also one that completed before the call); an
 //! operation's own error is its result, only `error.Canceled` leaves through the await, and
 //! `Timeout` is `Io.Timeout`'s.
 //!
-//! Waiting, two ways. A batch of nothing but `net_receive`s (at most `batch_park.ops_max` of them,
+//! Waiting, two ways. A batch of nothing but socket operations (at most `batch_park.ops_max`,
 //! and no more than the free waiter nodes plus the fiber's own) PARKS (`src/batch_park.zig`, ADR
 //! 0004 section 6): a node per operation joins its socket's waiter list, the deadline goes on the
 //! wheel, and an idle wait makes no syscall until the first event. A batch that holds any file
@@ -27,7 +28,7 @@
 //! matters on a single carrier: the carrier is never blocked, other fibers run, a cancel unparks
 //! the sleeper, and the wait costs no allocation and no registration (so `ConcurrencyUnavailable`
 //! never comes from here; `Io.Threaded` can return it because it may allocate). A batch whose
-//! `net_receive`s need more nodes than the pool has, even one with files, is forwarded whole,
+//! socket operations need more nodes than the pool has, even one with files, is forwarded whole,
 //! before any syscall.
 //!
 //! Cancelation: a request pending at entry is delivered before any syscall; one that arrives while
@@ -61,7 +62,7 @@ const slice_rounds_max: u64 = 1 << 40;
 /// A batch this runtime serves: the task that awaits it and how.
 const Served = struct {
     task: *concurrency.Task,
-    /// True when every operation is a `net_receive` and the nodes suffice: the parked wait.
+    /// True when every operation is a socket's and the nodes suffice: the parked wait.
     parked: bool,
 };
 
@@ -102,8 +103,8 @@ fn slot_cancel(userdata: ?*anyopaque, b: *Io.Batch) void {
 }
 
 /// How this runtime serves `b`, null when it goes whole to the baseline. The node count is checked
-/// here, before any syscall: the parked wait needs a waiter node per `net_receive`, the fiber's own
-/// plus the free spares.
+/// here, before any syscall: the parked wait needs a waiter node per socket operation, the fiber's
+/// own plus the free spares.
 fn served_task(rt: *Runtime, b: *const Io.Batch) ?Served {
     assert(b.storage.len > 0);
     if (rt.sched_state != .ready or !rt.sockets.enabled()) return null;
@@ -118,7 +119,7 @@ fn served_task(rt: *Runtime, b: *const Io.Batch) ?Served {
         const submission = &b.storage[index.toIndex()].submission;
         if (!op_served(rt, submission.operation)) return null;
         switch (submission.operation) {
-            .net_receive => sockets += 1,
+            .net_receive, .net_read, .net_write, .net_send => sockets += 1,
             .file_read_streaming, .file_write_streaming => files += 1,
             .device_io_control => unreachable, // Proof: `op_served` refused it.
         }
@@ -136,6 +137,9 @@ fn op_served(rt: *Runtime, operation: Io.Operation) bool {
         .net_receive => |o| one: {
             if (o.message_buffer.len != 1) break :one false;
             break :one rt.sockets.lookup(o.socket_handle) != null;
+        },
+        inline .net_read, .net_write, .net_send => |o| known: {
+            break :known rt.sockets.lookup(o.socket_handle) != null;
         },
         .file_read_streaming => |o| o.file.flags.nonblocking,
         .file_write_streaming => |o| o.file.flags.nonblocking,

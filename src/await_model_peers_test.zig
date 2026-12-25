@@ -385,7 +385,7 @@ test "the await model plan is reproducible from its seed and covers every branch
     for (0..64) |seed| {
         const plan = plan_make(seed);
         for (0..plan.count) |index| {
-            awaiters[@intFromEnum(plan.awaiter[index])] += 1;
+            awaiters[@backingInt(plan.awaiter[index])] += 1;
             if (plan.awaiter[index] == .fiber) {
                 if (plan.awaiter_first[index]) fiber_first += 1 else fiber_after += 1;
             }

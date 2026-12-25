@@ -229,7 +229,7 @@ test "futex: the model program is reproducible from its seed and varies across s
     const again = gen_ops(42);
     try std.testing.expect(std.meta.eql(first, again));
     var kinds_seen: [4]bool = @splat(false);
-    for (&first) |op| kinds_seen[@intFromEnum(op.kind)] = true;
+    for (&first) |op| kinds_seen[@backingInt(op.kind)] = true;
     // A program that never spawns, releases, mismatches and times out would test nothing.
     try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, &kinds_seen);
     try std.testing.expect(!std.meta.eql(first, gen_ops(43)));

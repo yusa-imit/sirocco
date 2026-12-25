@@ -364,7 +364,7 @@ fn case_events_do_not_fit(comptime P: type) !void {
     }
 
     var out: [2]Event = undefined;
-    var seen = [_]bool{false} ** pairs_max;
+    var seen: [pairs_max]bool = @splat(false);
     for ([_]u32{ 2, 2, 0 }) |expected| {
         const n = poller.wait(wait_ns_max * @intFromBool(expected > 0), &out);
         try testing.expectEqual(expected, n);
@@ -472,7 +472,7 @@ const Shadow = struct {
     pending: [pairs_max]bool,
 
     fn token(index: usize, interest: Interest) u64 {
-        return index * 2 + @intFromEnum(interest) + 1;
+        return index * 2 + @backingInt(interest) + 1;
     }
 
     fn ready(shadow: *const Shadow, index: usize, interest: Interest) bool {
@@ -486,7 +486,7 @@ const Shadow = struct {
         var count: u32 = 0;
         for (0..pairs_max) |index| {
             for ([_]Interest{ .read, .write }) |interest| {
-                const is_armed = shadow.armed[index][@intFromEnum(interest)];
+                const is_armed = shadow.armed[index][@backingInt(interest)];
                 if (is_armed and shadow.ready(index, interest)) count += 1;
             }
         }
@@ -508,7 +508,7 @@ const Shadow = struct {
     /// An event is valid when its pair was armed and ready; it then consumes the registration.
     fn consume(shadow: *Shadow, event: Event) !void {
         const index: usize = @intCast((event.token - 1) / 2);
-        const slot = &shadow.armed[index][@intFromEnum(event.interest)];
+        const slot = &shadow.armed[index][@backingInt(event.interest)];
         try testing.expectEqual(token(index, event.interest), event.token);
         try testing.expect(slot.*);
         try testing.expect(shadow.ready(index, event.interest));
@@ -520,14 +520,14 @@ const Shadow = struct {
 fn model_check_armed(comptime P: type, poller: *const P, shadow: *const Shadow) !void {
     for (0..Shadow.pairs_max) |index| {
         for ([_]Interest{ .read, .write }) |interest| {
-            const want = shadow.armed[index][@intFromEnum(interest)];
+            const want = shadow.armed[index][@backingInt(interest)];
             try testing.expectEqual(want, poller.is_armed(shadow.pairs[index].a, interest));
         }
     }
 }
 
 fn model_arm(comptime P: type, poller: *P, shadow: *Shadow, index: usize, i: Interest) !void {
-    const slot = &shadow.armed[index][@intFromEnum(i)];
+    const slot = &shadow.armed[index][@backingInt(i)];
     if (slot.*) return;
     try poller.arm(shadow.pairs[index].a, i, Shadow.token(index, i));
     slot.* = true;
@@ -535,7 +535,7 @@ fn model_arm(comptime P: type, poller: *P, shadow: *Shadow, index: usize, i: Int
 
 fn model_disarm(comptime P: type, poller: *P, shadow: *Shadow, index: usize, i: Interest) void {
     poller.disarm(shadow.pairs[index].a, i);
-    shadow.armed[index][@intFromEnum(i)] = false;
+    shadow.armed[index][@backingInt(i)] = false;
 }
 
 /// Polls until the kernel has nothing more to report. A backend may split the two ready
@@ -568,15 +568,15 @@ fn case_model(comptime P: type) !void {
 
     var shadow: Shadow = .{
         .pairs = undefined,
-        .armed = .{.{ false, false }} ** Shadow.pairs_max,
-        .pending = .{false} ** Shadow.pairs_max,
+        .armed = @splat(.{ false, false }),
+        .pending = @splat(false),
     };
     for (&shadow.pairs) |*pair| pair.* = pair_open();
     defer for (shadow.pairs) |pair| pair_close(pair);
 
     for (0..ops_max) |_| {
         const index = random.uintLessThan(usize, Shadow.pairs_max);
-        const interest: Interest = @enumFromInt(random.uintLessThan(u8, 2));
+        const interest: Interest = @fromBackingInt(@intCast(random.uintLessThan(u8, 2)));
         switch (random.uintLessThan(u8, 5)) {
             0 => try model_arm(P, &poller, &shadow, index, interest),
             1 => model_disarm(P, &poller, &shadow, index, interest),
